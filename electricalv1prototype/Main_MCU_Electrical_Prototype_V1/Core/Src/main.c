@@ -56,6 +56,13 @@ UART_HandleTypeDef huart2;
 
 /* USER CODE BEGIN PV */
 
+/* Pi integration: replace locally before hardware testing.
+ * Do NOT commit real Wi-Fi passwords. 192.0.2.10 is a placeholder, not the Pi's IP. */
+#define STREETLIGHT_WIFI_SSID "REPLACE_WITH_TEST_WIFI_SSID"
+#define STREETLIGHT_WIFI_PASS "REPLACE_WITH_TEST_WIFI_PASSWORD"
+#define PI_SERVER_IP "192.0.2.10"
+#define PI_SERVER_PORT 8000
+
 BMS_Data_t bmsData = {0};
 uint8_t light_state = 0;
 //uint8_t red = 180, green = 0, blue = 0;
@@ -140,7 +147,7 @@ int main(void)
     LED_Init();
 
     // Connect to Hotspot
-    WiFi_Init_Station(&huart1, "Testing", "12346789"); // For Internet Connectivity
+    WiFi_Init_Station(&huart1, STREETLIGHT_WIFI_SSID, STREETLIGHT_WIFI_PASS); // For Internet Connectivity
     //WiFi_Init(&huart1); // with ESP as server
 
 
@@ -165,24 +172,27 @@ int main(void)
 	  	  	Display_UpdateRoutine(&bmsData, incomingBuses, red, green, blue);
 	        BMS_ProcessData(&huart2, &bmsData); // Keep updating BMS
 
-	        // 2. Wi-Fi Uploads
-	        uint32_t currentTick = HAL_GetTick();
-	        if (currentTick - lastUploadTick >= uploadInterval) {
-	            WiFi_SendDataToThingSpeak(&huart1, &bmsData);
-	            lastUploadTick = currentTick;
-	        }
+        // 2. Send real BMS readings to the Raspberry Pi (first version).
+        // Flask responds with the last dashboard command, if any.
+        uint32_t currentTick = HAL_GetTick();
+        if (currentTick - lastUploadTick >= uploadInterval) {
+            uint8_t ok = WiFi_PostReadingToPi(
+                &huart1, &bmsData, &mode, &red, &green, &blue,
+                radar, PI_SERVER_IP, PI_SERVER_PORT
+            );
 
-	        // 3. Wi-Fi Downloads
-	        if (HAL_GetTick() - lastReadTick >= readInterval) {
-	        	WiFi_ReadThingSpeak(&huart1, &mode, &red, &green, &blue, incomingBuses);
-
-	            // If the mode changes to 1 via Wi-Fi, update the LEDs immediately
-	            if (mode == 1) {
-	                LED_SetAll(red, green, blue);
-	                LED_Send(&htim3, TIM_CHANNEL_1);
-	            }
-	            lastReadTick = HAL_GetTick();
-	        }
+            if (ok) {
+                if (mode == 1) { // Manual RGB
+                    LED_SetAll(red, green, blue);
+                    LED_Send(&htim3, TIM_CHANNEL_1);
+                } else if (mode == 2) { // Motion sensing
+                    uint8_t value = radar ? 255 : 0;
+                    LED_SetAll(value, value, value);
+                    LED_Send(&htim3, TIM_CHANNEL_1);
+                }
+            }
+            lastUploadTick = HAL_GetTick();
+        }
 
   }
   /* USER CODE END 3 */

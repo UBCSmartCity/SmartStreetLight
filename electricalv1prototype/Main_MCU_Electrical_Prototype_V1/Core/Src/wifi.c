@@ -69,7 +69,7 @@ void WiFi_Init_Station(UART_HandleTypeDef *huart, char* ssid, char* pass) {
         // 3. Connect to the specified WiFi network
         ATisOK = 0;
         while(!ATisOK){
-          sprintf(ATcommand,"AT+CWJAP_CUR=\"Testing\",\"12346789\"\r\n");
+          snprintf(ATcommand, sizeof(ATcommand), "AT+CWJAP_CUR=\"%s\",\"%s\"\r\n", ssid, pass);
           memset(rxBuffer,0,sizeof(rxBuffer));
           HAL_UART_Transmit(huart,(uint8_t *)ATcommand,strlen(ATcommand),1000);
           HAL_UART_Receive (huart, rxBuffer, 512, 20000);
@@ -444,4 +444,181 @@ CLOSE:
     HAL_UART_Transmit(huart, (uint8_t*)"AT+CIPCLOSE\r\n", 13, 500);
     HAL_Delay(500);
     UART_Reset(huart);
+}
+
+/*
+ * SmartStreetLight: real STM32/ESP-AT -> Raspberry Pi Flask server integration.
+ * Paste this block near the END of the existing Core/Src/wifi.c.
+ * Keep the original firmware's includes and existing functions.
+ * Requires the prototype shown in integration instructions.
+ * Hardware testing is still required.
+ */
+
+/* The UART response includes ESP AT messages and an HTTP response. */
+static char pi_http_rx[1536];
+
+static int Pi_WaitFor(UART_HandleTypeDef *huart, const char *expected, uint32_t timeout_ms)
+{
+    uint32_t start = HAL_GetTick();
+    size_t used = 0;
+    uint8_t ch = 0;
+    memset(pi_http_rx, 0, sizeof(pi_http_rx));
+
+    while ((uint32_t)(HAL_GetTick() - start) < timeout_ms) {
+        if (HAL_UART_Receive(huart, &ch, 1, 20) != HAL_OK) continue;
+        if (used + 1 >= sizeof(pi_http_rx)) return 0;
+        pi_http_rx[used++] = (char)ch;
+        pi_http_rx[used] = '\0';
+        if (strstr(pi_http_rx, expected)) return 1;
+        if (strstr(pi_http_rx, "ERROR") || strstr(pi_http_rx, "FAIL")) return 0;
+    }
+    return 0;
+}
+
+static int Pi_AT(UART_HandleTypeDef *huart, const char *command,
+                 const char *expected, uint32_t timeout_ms)
+{
+    size_t len = strlen(command);
+    if (len > UINT16_MAX) return 0;
+    if (HAL_UART_Transmit(huart, (uint8_t *)command, (uint16_t)len, 1000) != HAL_OK)
+        return 0;
+    return Pi_WaitFor(huart, expected, timeout_ms);
+}
+
+/* Read responses that may arrive in multiple UART chunks. */
+static int Pi_ReadHttpReply(UART_HandleTypeDef *huart, uint32_t timeout_ms)
+{
+    uint32_t start = HAL_GetTick();
+    size_t used = 0;
+    uint8_t ch = 0;
+    memset(pi_http_rx, 0, sizeof(pi_http_rx));
+
+    while ((uint32_t)(HAL_GetTick() - start) < timeout_ms) {
+        if (HAL_UART_Receive(huart, &ch, 1, 20) != HAL_OK) continue;
+        if (used + 1 >= sizeof(pi_http_rx)) break;
+        pi_http_rx[used++] = (char)ch;
+        pi_http_rx[used] = '\0';
+        if (strstr(pi_http_rx, "CLOSED")) break;
+    }
+    return strstr(pi_http_rx, "HTTP/1.1 200") != NULL ||
+           strstr(pi_http_rx, "HTTP/1.0 200") != NULL;
+}
+
+static int Pi_JsonInt(const char *start, const char *key, int *value)
+{
+    char search[40];
+    if (snprintf(search, sizeof(search), "\"%s\"", key) >= (int)sizeof(search)) return 0;
+    const char *p = strstr(start, search);
+    if (!p) return 0;
+    p = strchr(p + strlen(search), ':');
+    if (!p || sscanf(p + 1, " %d", value) != 1) return 0;
+    return 1;
+}
+
+/* Only mode + RGB are handled in this first integration (bus schedule is separate). */
+static void Pi_ApplyCommand(const char *response, volatile uint8_t *mode,
+                            volatile uint8_t *red, volatile uint8_t *green,
+                            volatile uint8_t *blue)
+{
+    const char *cmd = strstr(response, "\"command\"");
+    if (!cmd) return;
+
+    int m = 0;
+    if (!Pi_JsonInt(cmd, "light_mode", &m) || (m != 1 && m != 2)) return;
+
+    const char *color = strstr(cmd, "\"command_color\"");
+    if (color) {
+        int r = 0, g = 0, b = 0;
+        if (Pi_JsonInt(color, "r", &r) && Pi_JsonInt(color, "g", &g) &&
+            Pi_JsonInt(color, "b", &b) && r >= 0 && r <= 255 &&
+            g >= 0 && g <= 255 && b >= 0 && b <= 255) {
+            *red = (uint8_t)r;
+            *green = (uint8_t)g;
+            *blue = (uint8_t)b;
+        }
+    }
+    *mode = (uint8_t)m;
+}
+
+/*
+ * Send a REAL sensor reading, and receive the latest manual/motion-mode command.
+ * The STM32's Wi-Fi UART is connected to an ESP module using AT commands.
+ * host: Pi's IP address, e.g. "192.168.1.123" (not localhost).
+ * port: 8000 for Sissi's Flask app.
+ */
+uint8_t WiFi_PostReadingToPi(UART_HandleTypeDef *huart,
+                             const BMS_Data_t *bms,
+                             volatile uint8_t *mode,
+                             volatile uint8_t *red,
+                             volatile uint8_t *green,
+                             volatile uint8_t *blue,
+                             uint8_t motion_detected,
+                             const char *host,
+                             uint16_t port)
+{
+    if (!huart || !bms || !mode || !red || !green || !blue || !host) return 0;
+
+    /* The BMS MCU already converts sensor measurements to V*10 / A*10
+       before sending them by UART to this Main MCU. Do NOT divide again.
+       See BMS_MCU/Core/Src/main.c: voltage_mV/100, current_mA/100. */
+    unsigned int actual_r = *red, actual_g = *green, actual_b = *blue;
+    if (*mode == 2) { /* radar mode: white on motion; off otherwise */
+        actual_r = actual_g = actual_b = motion_detected ? 255 : 0;
+    }
+
+    char body[384];
+    int body_len = snprintf(body, sizeof(body),
+        "{\"light_id\":1,"
+        "\"battery_voltage_x10\":%u,"
+        "\"battery_level_pct\":%u,"
+        "\"battery_current_x10\":%u,"
+        "\"generator_voltage_x10\":%u,"
+        "\"generator_current_x10\":%u,"
+        "\"temperature_c\":null,"
+        "\"charging\":%s,"
+        "\"light_mode\":%u,"
+        "\"current_color\":{\"r\":%u,\"g\":%u,\"b\":%u}}",
+        (unsigned)bms->voltage_battery,
+        (unsigned)bms->percentage,
+        (unsigned)bms->current_battery,
+        (unsigned)bms->voltage_generation,
+        (unsigned)bms->current_generation,
+        bms->status == 'C' ? "true" : "false",
+        (unsigned)*mode, actual_r, actual_g, actual_b);
+    if (body_len < 0 || body_len >= (int)sizeof(body)) return 0;
+
+    char request[640];
+    int request_len = snprintf(request, sizeof(request),
+        "POST /api/readings HTTP/1.1\r\n"
+        "Host: %s:%u\r\n"
+        "Content-Type: application/json\r\n"
+        "Content-Length: %d\r\n"
+        "Connection: close\r\n\r\n%s",
+        host, (unsigned)port, body_len, body);
+    if (request_len < 0 || request_len >= (int)sizeof(request)) return 0;
+
+    char at[128];
+    int len = snprintf(at, sizeof(at), "AT+CIPSTART=\"TCP\",\"%s\",%u\r\n",
+                       host, (unsigned)port);
+    if (len < 0 || len >= (int)sizeof(at)) return 0;
+    if (!Pi_AT(huart, at, "CONNECT", 5000)) return 0;
+
+    len = snprintf(at, sizeof(at), "AT+CIPSEND=%d\r\n", request_len);
+    if (len < 0 || len >= (int)sizeof(at)) goto CLOSE;
+    if (!Pi_AT(huart, at, ">", 3000)) goto CLOSE;
+
+    if (HAL_UART_Transmit(huart, (uint8_t *)request,
+                          (uint16_t)request_len, 1500) != HAL_OK) goto CLOSE;
+
+    if (!Pi_ReadHttpReply(huart, 6000)) goto CLOSE;
+    Pi_ApplyCommand(pi_http_rx, mode, red, green, blue);
+    /* Ensure socket is closed before the next upload. */
+    HAL_UART_Transmit(huart, (uint8_t *)"AT+CIPCLOSE\r\n", 13, 500);
+    return 1;
+
+CLOSE:
+    /* The peer usually closed the socket because of the HTTP header.
+       Explicitly close if still open; failure to close is not fatal. */
+    HAL_UART_Transmit(huart, (uint8_t *)"AT+CIPCLOSE\r\n", 13, 500);
+    return 0;
 }
